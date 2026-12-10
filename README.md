@@ -41,8 +41,8 @@ Applied **in this order** on stock `04923c5` (they are not independent):
 | P3 | `nat46: in-place translation with ownership and bounds checks` | Translate in the received skb when it is not shared/cloned: `skb_push()/skb_pull()/skb_trim()` instead of copy + expand; snapshot `iphdr`/`ipv6hdr` before overwriting; explicit `-EINPROGRESS` ownership contract; `if/else if` in `nat46_netdev_xmit()`; copy fallback plus imported upstream bounds/IHL safety fixes; demote an always-on `nat46debug(0, ...)`. | ~6–12 core-s/GB, the largest single contributor |
 
 All three are plain `.patch` files under [`patches/`](patches/) as well as commits in the branch
-history. `tests/` (upstream tree) contains the Python models used during review; the checksum and
-in-place models passed 25,003 and 7,341 checks respectively. The patched module **was built
+history. `tests/` contains the userspace Python/C models used during review (reproducible with
+Python 3 only): the checksum and in-place models pass 25,003 and 7,341 checks respectively. The patched module **was built
 successfully** with the 25.12.6 Filogic SDK; see [docs/BUILD.md](docs/BUILD.md).
 
 ## Measured results (A/B on the same router)

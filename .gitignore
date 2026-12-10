@@ -29,3 +29,6 @@ nat46-sdk-work/
 bench-results/
 artifacts/
 *.log
+
+__pycache__/
+*.pyc
