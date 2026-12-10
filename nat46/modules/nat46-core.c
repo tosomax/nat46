@@ -1650,7 +1650,7 @@ static int pairs_xlate_v6_to_v4_outer(nat46_instance_t *nat46, struct ipv6hdr *i
 
 int nat46_ipv6_input(struct sk_buff *old_skb) {
   struct ipv6hdr *ip6h = ipv6_hdr(old_skb);
-  nat46_instance_t *nat46 = get_nat46_instance(old_skb);
+  nat46_instance_t *nat46;
   uint16_t proto;
   uint16_t frag_off;
   uint16_t frag_id;
@@ -1664,6 +1664,13 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
   int v6packet_l3size = sizeof(*ip6h);
   int l3_infrag_payload_len = ntohs(ip6h->payload_len);
   int check_for_l4 = 0;
+
+  /* RCU replaces the two mutex operations per packet. The instance stays
+   * alive until rcu_read_unlock() even if the control path swaps it. */
+  rcu_read_lock();
+  nat46 = nat46_get_instance_rcu(old_skb->dev);
+  if (!nat46)
+    goto done;
 
   nat46debug(4, "nat46_ipv6_input packet");
 
@@ -1805,7 +1812,7 @@ int nat46_ipv6_input(struct sk_buff *old_skb) {
   /* TBD: should copy be released here? */
 
 done:
-  release_nat46_instance(nat46);
+  rcu_read_unlock();
   return err;
 }
 
@@ -1936,7 +1943,7 @@ static int pairs_xlate_v4_to_v6_outer(nat46_instance_t *nat46, struct iphdr *hdr
 
 
 int nat46_ipv4_input(struct sk_buff *old_skb) {
-  nat46_instance_t *nat46 = get_nat46_instance(old_skb);
+  nat46_instance_t *nat46;
   struct sk_buff *new_skb;
   uint16_t sport = 0, dport = 0;
 
@@ -1954,6 +1961,11 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
 
   memset(v6saddr, 1, 16);
   memset(v6daddr, 2, 16);
+
+  rcu_read_lock();
+  nat46 = nat46_get_instance_rcu(old_skb->dev);
+  if (!nat46)
+    goto done;
 
   if (ip4_input_not_interested(nat46, hdr4, old_skb)) {
     goto done;
@@ -2100,7 +2112,7 @@ int nat46_ipv4_input(struct sk_buff *old_skb) {
   netif_rx(new_skb);
 
 done:
-  release_nat46_instance(nat46);
+  rcu_read_unlock();
   return err;
 }
 

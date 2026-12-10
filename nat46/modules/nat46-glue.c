@@ -18,7 +18,9 @@
 #include "nat46-glue.h"
 #include "nat46-core.h"
 
-static DEFINE_MUTEX(ref_lock);
+/* Only the (rare) control path serializes on this lock. The datapath uses
+ * rcu_read_lock()/rcu_dereference() and takes no lock and no reference. */
+static DEFINE_SPINLOCK(ref_lock);
 static int is_valid_nat46(nat46_instance_t *nat46) {
   return (nat46 && (nat46->sig == NAT46_SIGNATURE));
 }
@@ -48,27 +50,57 @@ nat46_instance_t *alloc_nat46_instance(int npairs, nat46_instance_t *old, int fr
 }
 
 
-nat46_instance_t *get_nat46_instance(struct sk_buff *sk) {
-  nat46_instance_t *nat46 = netdev_nat46_instance(sk->dev);
-  mutex_lock(&ref_lock);
+/* Replace *slot with new_nat46 under ref_lock and hand back the previous
+ * instance. The caller must synchronize_rcu() and then drop the slot's
+ * reference with release_nat46_instance(). Reading the pointer *inside*
+ * the lock closes the race described in upstream PR #89 (the old code read
+ * it before taking the lock, so a concurrent replace could free it first). */
+nat46_instance_t *nat46_swap_instance(nat46_instance_t **slot, nat46_instance_t *new_nat46) {
+  nat46_instance_t *old;
+
+  spin_lock_bh(&ref_lock);
+  old = rcu_dereference_protected(*slot, lockdep_is_held(&ref_lock));
+  rcu_assign_pointer(*slot, new_nat46);
+  spin_unlock_bh(&ref_lock);
+  return old;
+}
+
+/* Datapath lookup: the caller holds rcu_read_lock(), so the instance stays
+ * alive across the whole translation even if the control path swaps it out.
+ * No refcount is touched - this is the hot path (was 2 mutex ops/packet). */
+nat46_instance_t *nat46_get_instance_rcu(struct net_device *dev) {
+  nat46_instance_t *nat46 = rcu_dereference(*netdev_nat46_instance_slot(dev));
+  return is_valid_nat46(nat46) ? nat46 : NULL;
+}
+
+/* Control-path lookup: the reference is taken under ref_lock, in the same
+ * critical section as the pointer read, so it cannot point at freed memory. */
+nat46_instance_t *nat46_get_instance_ref(struct net_device *dev) {
+  nat46_instance_t *nat46;
+
+  spin_lock_bh(&ref_lock);
+  nat46 = rcu_dereference_protected(*netdev_nat46_instance_slot(dev),
+                                    lockdep_is_held(&ref_lock));
   if (is_valid_nat46(nat46)) {
     nat46->refcount++;
-    mutex_unlock(&ref_lock);
+    spin_unlock_bh(&ref_lock);
     return nat46;
-  } else {
-    printk("[nat46] get_nat46_instance: Could not find a valid NAT46 instance!");
-    mutex_unlock(&ref_lock);
-    return NULL;
   }
+  spin_unlock_bh(&ref_lock);
+  printk("[nat46] nat46_get_instance_ref: Could not find a valid NAT46 instance!\n");
+  return NULL;
 }
 
 void release_nat46_instance(nat46_instance_t *nat46) {
-  mutex_lock(&ref_lock);
-  nat46->refcount--;
-  if(0 == nat46->refcount) {
-    printk("[nat46] release_nat46_instance: freeing nat46 instance with %d pairs\n", nat46->npairs);
+  int free_it;
+
+  spin_lock_bh(&ref_lock);
+  free_it = (0 == --nat46->refcount);
+  if (free_it)
     nat46->sig = FREED_NAT46_SIGNATURE;
+  spin_unlock_bh(&ref_lock);
+  if (free_it) {
+    printk("[nat46] release_nat46_instance: freeing nat46 instance with %d pairs\n", nat46->npairs);
     kfree(nat46);
   }
-  mutex_unlock(&ref_lock);
 }

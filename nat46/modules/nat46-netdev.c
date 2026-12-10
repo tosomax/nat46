@@ -96,12 +96,22 @@ void *netdev_nat46_instance(struct net_device *dev) {
 	return priv->nat46;
 }
 
-static void netdev_nat46_set_instance(struct net_device *dev, nat46_instance_t *new_nat46) {
+nat46_instance_t **netdev_nat46_instance_slot(struct net_device *dev) {
 	nat46_netdev_priv_t *priv = netdev_priv(dev);
-	if(priv->nat46) {
-		release_nat46_instance(priv->nat46);
+	return &priv->nat46;
+}
+
+static void netdev_nat46_set_instance(struct net_device *dev, nat46_instance_t *new_nat46) {
+	nat46_instance_t **slot = netdev_nat46_instance_slot(dev);
+	nat46_instance_t *old = nat46_swap_instance(slot, new_nat46);
+
+	/* Wait for in-flight datapath readers of the old instance before
+	 * dropping the slot's reference. They hold rcu_read_lock(), not a
+	 * refcount, so this is what keeps the object alive for them. */
+	if (old) {
+		synchronize_rcu();
+		release_nat46_instance(old);
 	}
-	priv->nat46 = new_nat46;
 }
 
 static void nat46_netdev_setup(struct net_device *dev)
@@ -111,7 +121,7 @@ static void nat46_netdev_setup(struct net_device *dev)
 
 	memset(priv, 0, sizeof(*priv));
 	priv->sig = NAT46_DEVICE_SIGNATURE;
-	priv->nat46 = nat46;
+	rcu_assign_pointer(priv->nat46, nat46);
 
 	dev->netdev_ops = &nat46_netdev_ops;
 	dev->type = ARPHRD_NONE;
@@ -250,14 +260,23 @@ int nat46_insert(struct net *net, char *devname, char *buf) {
 	struct net_device *dev = find_dev(net, devname);
 	int ret = -1;
 	if(dev) {
-		nat46_instance_t *nat46 = netdev_nat46_instance(dev);
+		nat46_instance_t *nat46 = nat46_get_instance_ref(dev);
+		if (!nat46)
+			return -1;
 		nat46_instance_t *nat46_new = alloc_nat46_instance(nat46->npairs+1, nat46, 0, 1, -1);
 		if(nat46_new) {
-			netdev_nat46_set_instance(dev, nat46_new);
+			/* Configure the private copy before publishing it, so the
+			 * RCU datapath sees either the old rules or a complete
+			 * new rule, never a half-parsed one. */
 			ret = nat46_set_ipair_config(nat46_new, 0, buf, strlen(buf));
+			if (0 == ret)
+				netdev_nat46_set_instance(dev, nat46_new);
+			else
+				release_nat46_instance(nat46_new);
 		} else {
 			printk("Could not insert a new rule on device %s\n", devname);
 		}
+		release_nat46_instance(nat46);
 	}
 	return ret;
 }
@@ -265,8 +284,23 @@ int nat46_insert(struct net *net, char *devname, char *buf) {
 int nat46_configure(struct net *net, char *devname, char *buf) {
 	struct net_device *dev = find_dev(net, devname);
 	if(dev) {
-		nat46_instance_t *nat46 = netdev_nat46_instance(dev);
-		return nat46_set_config(nat46, buf, strlen(buf));
+		nat46_instance_t *nat46 = nat46_get_instance_ref(dev);
+		int ret = -1;
+		if (!nat46)
+			return -1;
+		/* Copy-on-write: nat46_set_config() edits rules in place, which
+		 * an RCU reader could observe half-updated. Build and publish a
+		 * complete replacement instead. */
+		nat46_instance_t *nat46_new = alloc_nat46_instance(nat46->npairs, nat46, 0, 0, -1);
+		if(nat46_new) {
+			ret = nat46_set_config(nat46_new, buf, strlen(buf));
+			if (0 == ret)
+				netdev_nat46_set_instance(dev, nat46_new);
+			else
+				release_nat46_instance(nat46_new);
+		}
+		release_nat46_instance(nat46);
+		return ret;
 	} else {
 		return -1;
 	}
@@ -282,8 +316,10 @@ int nat46_remove(struct net *net, char *devname, char *buf) {
 	int i;
 
 	if((dev = find_dev(net, devname)) == NULL ||
-	   (nat46 = netdev_nat46_instance(dev)) == NULL ||
+	   (nat46 = nat46_get_instance_ref(dev)) == NULL ||
 	   (nat46_remove = alloc_nat46_instance(1, NULL, -1, -1, -1)) == NULL) {
+		if (nat46)
+			release_nat46_instance(nat46);
 		return ret;
 	}
 
@@ -309,18 +345,25 @@ int nat46_remove(struct net *net, char *devname, char *buf) {
 		}
 	}
 	release_nat46_instance(nat46_remove);
+	release_nat46_instance(nat46);
 	return ret;
 }
 
 void nat64_show_all_configs(struct net *net, struct seq_file *m) {
         struct net_device *dev;
 	dev_lock_list();
+	/* Explicit RCU section also on < 6.9, where dev_lock_list() is the
+	 * dev_base_lock read lock instead of rcu_read_lock(). Nesting is
+	 * harmless. No refcount is taken here. */
+	rcu_read_lock();
 	dev = first_net_device(net);
 	while (dev) {
-		if(is_nat46(dev)) {
-			nat46_instance_t *nat46 = netdev_nat46_instance(dev);
+		/* The RCU lookup stays valid while we format the instance;
+		 * GFP_ATOMIC because sleeping inside RCU is illegal. */
+		nat46_instance_t *nat46 = is_nat46(dev) ? nat46_get_instance_rcu(dev) : NULL;
+		if(nat46) {
 			int ipair = -1;
-			char *buf = kmalloc(NAT46_CFG_BUFLEN + 1, GFP_KERNEL);
+			char *buf = kmalloc(NAT46_CFG_BUFLEN + 1, GFP_ATOMIC);
 			seq_printf(m, "add %s\n", dev->name);
 			if(buf) {
 				for(ipair = 0; ipair < nat46->npairs; ipair++) {
@@ -337,6 +380,7 @@ void nat64_show_all_configs(struct net *net, struct seq_file *m) {
 		}
 		dev = next_net_device(dev);
 	}
+	rcu_read_unlock();
 	dev_unlock_list();
 
 }
