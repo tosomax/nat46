@@ -74,10 +74,13 @@ static netdev_tx_t nat46_netdev_xmit(struct sk_buff *skb, struct net_device *dev
 
 	dev->stats.rx_packets++;
 	dev->stats.rx_bytes += skb->len;
+	/* else if: in-place translation changes skb->protocol on this very
+	 * skb, so a second independent if would translate it back. A nonzero
+	 * return means the skb was handed to netif_rx()/defrag and must NOT be
+	 * freed here (P3 in-place path returns -EINPROGRESS). */
 	if(ETH_P_IP == ntohs(skb->protocol)) {
 		ret = nat46_ipv4_input(skb);
-	}
-	if(ETH_P_IPV6 == ntohs(skb->protocol)) {
+	} else if(ETH_P_IPV6 == ntohs(skb->protocol)) {
 		ret = nat46_ipv6_input(skb);
 	}
 	if(0 == ret) {
