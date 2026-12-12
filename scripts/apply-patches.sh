@@ -1,5 +1,5 @@
 #!/bin/sh
-# Verify and apply the four patches in order on a clean stock checkout.
+# Verify and apply the patches (001-004, 006) in order on a clean stock checkout.
 # Usage: ./apply-patches.sh /path/to/stock-checkout
 set -eu
 [ $# -eq 1 ] || { echo "usage: $0 <stock-checkout>" >&2; exit 1; }

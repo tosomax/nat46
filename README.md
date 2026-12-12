@@ -1,7 +1,8 @@
 # nat46 — CPU performance patches for OpenWrt 25.12.6 / MediaTek Filogic
 
 This repository is a **fork of [ayourtch/nat46](https://github.com/ayourtch/nat46)**, carrying a
-four-patch series (P1–P3 plus a GSO passthrough patch) that reduces the CPU cost of the NAT46
+five-patch series (P1–P3 plus a GSO passthrough patch P4 and a single-pass download fastpath P5,
+patch files `001`–`004` and `006`) that reduces the CPU cost of the NAT46
 (MAP-T) datapath. The work is based on
 upstream commit `04923c51039e8ca270c6f1dde3f04f3b36958089`, the source revision pinned by the
 OpenWrt `v25.12.6` `kmod-nat46` package Makefile, and was built and validated against the
@@ -41,12 +42,14 @@ Applied **in this order** on stock `04923c5` (they are not independent):
 | P2 | `nat46: RCU instance lookup on the datapath` | Replace the two per-packet mutexes with `rcu_read_lock()`/`rcu_dereference()`; copy-on-write config publication plus `synchronize_rcu()` in the control path. Also fixes the include-order issue of the instance-slot declaration. | ~1–3 core-s/GB, especially with multiple streams |
 | P3 | `nat46: in-place translation with ownership and bounds checks` | Translate in the received skb when it is not shared/cloned: `skb_push()/skb_pull()/skb_trim()` instead of copy + expand; snapshot `iphdr`/`ipv6hdr` before overwriting; explicit `-EINPROGRESS` ownership contract; `if/else if` in `nat46_netdev_xmit()`; copy fallback plus imported upstream bounds/IHL safety fixes; demote an always-on `nat46debug(0, ...)`. | ~6–12 core-s/GB, the largest single contributor |
 | P4 (GSO) | `nat46: GSO passthrough for TCP superpackets` | Declare minimal GSO features (`SG`, `IP_CSUM`, `IPV6_CSUM`, `TSO`, `TSO6`, `TSO_ECN`, `TSO_MANGLEID`; `hw`/`vlan` mirrored; `gso_max_size` 65575) and translate eligible TCP superpackets once: convert `gso_type` TCPV4↔TCPV6 (ECN preserved; `FIXEDID` only v4→v6, then dropped), install the new family's `CHECKSUM_PARTIAL` seed at the aggregate length; explicit segmentation fallback for every other GSO skb. Requires `rx-gro-list off` on the physical RX device (see below). | measured −35 % core-s/GB vs P1+P2+P3 (−45 % vs verified stock), single-flow (below) |
+| P5 (single-pass, patch 006) | `nat46: single-pass fastpath for MAP-T download` | Download-only hook at IPv6 PRE_ROUTING −250 (after defrag −400 and raw −300, before conntrack −200): translate plain non-GSO TCP/UDP in the MAP domain in place and reinject with `netif_receive_skb()` as IPv4 on `map-wan6_4`, skipping the IPv6 routing/FORWARD/xmit giro; runtime binding via `/proc/net/nat46/control` (`wan`/`nowan`); total `NF_ACCEPT` fallback for ICMPv6, fragments, GSO, out-of-domain, router-local, multicast, cloned skbs, extension headers/ESP and hairpin oddities. Upload is not accelerated (must translate after SNAT). See [docs/SINGLE-PASS.md](docs/SINGLE-PASS.md). | measured 9.2 ± 0.5 core-s/GB single-flow (−11 % vs GSO 10.3 ± 0.9; −51 % vs stock 18.7 ± 1.5), below |
 
-All four are plain `.patch` files under [`patches/`](patches/) as well as commits in the branch
+All five are plain `.patch` files under [`patches/`](patches/) as well as commits in the branch
 history. `tests/` contains the userspace Python/C models used during review (reproducible with
 Python 3 only): the checksum, in-place and GSO models pass 25,003, 7,341 and 13,332 checks
 respectively. The patched module **was built successfully** with the 25.12.6 Filogic SDK; see
-[docs/BUILD.md](docs/BUILD.md) and [docs/GSO-NOTES.md](docs/GSO-NOTES.md).
+[docs/BUILD.md](docs/BUILD.md), [docs/GSO-NOTES.md](docs/GSO-NOTES.md) and
+[docs/SINGLE-PASS.md](docs/SINGLE-PASS.md).
 
 ## Measured results (A/B on the same router)
 
@@ -95,6 +98,25 @@ GRO aggregates (`TCPVx[+ECN]`, `CHECKSUM_PARTIAL`) reach nat46 and be translated
 Persist it with [`scripts/10-nat46-gro-fraglist`](scripts/10-nat46-gro-fraglist) (hotplug,
 idempotent, no-op without `ethtool`); full analysis in [docs/GSO-NOTES.md](docs/GSO-NOTES.md).
 
+### Single-pass download (P5, patch 006)
+
+Experimental download-only fastpath, off until bound at runtime
+(`wan map-wan6_4 eth1.101` on `/proc/net/nat46/control`; persisted by
+[`scripts/20-nat46-singlepass`](scripts/20-nat46-singlepass)). Same single-flow harness
+(3 runs for this row):
+
+| Configuration | CPU cost | CPU (1 core) | Throughput |
+|---|---|---|---|
+| Stock (verified pure) | 18.7 ± 1.5 core-s/GB (reference) | 95 % ± 14 % | 407 ± 38 Mbps |
+| GSO v2 (final patch 004) | 10.3 ± 0.9 core-s/GB (−45 % vs stock) | 85 % | 686 ± 82 Mbps |
+| Single-pass (patch 006, binding on) | **9.2 ± 0.5 core-s/GB** (−51 % vs stock, ≈ −11 % vs GSO) | **70 %** | server-dependent |
+
+Multi-stream IPv4 download with the binding measured 828 Mbps at 86 % of one core
+(8.2 core-s/GB). GSO superpackets take the fallback xmit path and keep the P4 behaviour;
+upload is unchanged. Design, checksum contract, closed verification gates and staged-test
+results: [docs/SINGLE-PASS.md](docs/SINGLE-PASS.md); remaining robustness tests:
+[docs/ROBUSTNESS-TODO.md](docs/ROBUSTNESS-TODO.md).
+
 ## Quick build
 
 ```sh
@@ -116,7 +138,12 @@ Reproducible SDK + Docker pipeline, exact SDK URL/hash, vermagic and reference a
    `rmmod nat46`, `insmod /tmp/nat46.ko`, bring MAP-T back up and run real traffic for 15–30 min
    while watching `dmesg`/`logread`. Automatic rollback script: [`scripts/staged-test.sh`](scripts/staged-test.sh).
 2. **Promote** only after go/no-go: stage the stock `.ko` and `.apk` first, then install the
-   `-r2` apk and reboot; verify vermagic, `lsmod`, `ifstatus` and `/proc/net/nat46/control`.
+   patched apk and reboot; verify vermagic, `lsmod`, `ifstatus` and `/proc/net/nat46/control`.
+   For the single-pass build, also install
+   [`scripts/20-nat46-singlepass`](scripts/20-nat46-singlepass) as
+   `/etc/hotplug.d/iface/20-nat46-singlepass` — it binds on `wan6_4` ifup and unbinds
+   (`nowan`) on ifdown, so the fastpath is active from boot and can be dropped instantly
+   without unloading the module (see [docs/SINGLE-PASS.md](docs/SINGLE-PASS.md)).
 3. **Roll back without internet**: replace `/lib/modules/6.12.112/nat46.ko` with the saved stock
    copy and reboot (or reinstall the stock apk with `--force-reinstall`). Failsafe and U-Boot
    recovery are the floor escape plans.
@@ -132,6 +159,12 @@ Full runbook, verification commands, go/no-go table and "never do this" list:
 * GSO passthrough (P4) is TCP-only and needs `rx-gro-list off` on the physical RX device (see
   above). Every other GSO type takes the explicit segmentation fallback and keeps the P1–P3
   behaviour. Fraglist aggregates are deliberately not translated in place.
+* Single-pass (P5, patch 006) is **download-only** and handles only plain non-GSO TCP/UDP in
+  the MAP domain; everything else (including GSO superpackets, ICMPv6, fragments and all of
+  upload) falls back to the stock/P4 paths. Its robustness suite (inbound port-forward from
+  an external source, 30–60 min soak with bind/unbind cycles, RPS enabled, ICMPv6 errors
+  with inner packets, fragment verification, end-to-end DNAT/MAC/DNS validation, IPv6 on
+  the LAN) is **still to do** — see [docs/ROBUSTNESS-TODO.md](docs/ROBUSTNESS-TODO.md).
 * Pending: sustained insert/remove/config-under-traffic stress test, KASAN/KCSAN + lockdep run,
   jumbo-frame and long-duration soak checks, functional DF/PMTU, mixed TCP/UDP port-forward and
   checksum-with-offloads-off tests, and a cold-boot validation of the fraglist hotplug script.
@@ -143,11 +176,12 @@ Full runbook, verification commands, go/no-go table and "never do this" list:
 ## Layout
 
 ```
-patches/   four .patch files, applicable in sequence to stock 04923c5
+patches/   five .patch files (001-004, 006), applicable in sequence to stock 04923c5
 scripts/   staged test, firewall4 template snippet, anti-revert check, SDK helpers,
-           10-nat46-gro-fraglist hotplug (rx-gro-list off persistence)
-docs/      BUILD, RUNBOOK, BENCHMARKS, BLIND-PANEL, GSO-NOTES
-nat46/     upstream source + the four optimisation commits (P1, P2, P3, GSO)
+           10-nat46-gro-fraglist hotplug (rx-gro-list off persistence),
+           20-nat46-singlepass hotplug (P5 binding on wan6_4 ifup)
+docs/      BUILD, RUNBOOK, BENCHMARKS, BLIND-PANEL, GSO-NOTES, SINGLE-PASS, ROBUSTNESS-TODO
+nat46/     upstream source + the five optimisation commits (P1, P2, P3, GSO, single-pass)
 tests/     userspace checksum / in-place / GSO models
 ```
 

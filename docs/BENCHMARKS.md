@@ -114,6 +114,36 @@ classic GRO aggregates (`TCPVx[+ECN]`, `CHECKSUM_PARTIAL`) arrive whole and are 
 once — that is the configuration behind the v1/v2 rows above. See `docs/GSO-NOTES.md` and
 `scripts/10-nat46-gro-fraglist`.
 
+## Single-pass download — single-flow evolution (P5, patch 006)
+
+The single-pass build was measured with the same single-flow harness as the GSO rows above
+(one TCP connection, `curl -4`, 12 s windows, same 1 Hz `/proc/stat` sampler on the router
+with ~2 s pre-roll, core-s/GB computed the same way), but with **3 runs** instead of 5 for
+the new configuration and with the runtime binding on
+(`wan map-wan6_4 eth1.101` on `/proc/net/nat46/control`). Everything else (router, sampler,
+`rx-gro-list off`, fw4 setup) was held identical; only the loaded `nat46.ko` and the binding
+state changed. The fastpath is download-only and excludes GSO superpackets by design, so
+this row measures plain-segment download with the IPv6 giro skipped, while superpackets
+keep the patch-004 xmit behaviour.
+
+| Configuration (single TCP IPv4 download, MAP-T 1:1) | Throughput | CPU (mean, % of 1 core) | CPU cost | Δ vs verified stock |
+|---|---|---|---|---|
+| Stock (verified pure, 2026-12-12) | 407 ± 38 Mbps | 95 % ± 14 % | 18.7 ± 1.5 core-s/GB | — (reference) |
+| GSO v2 (final patch 004, binding n/a) | 686 ± 82 Mbps | 85 % | 10.3 ± 0.9 core-s/GB | −45 % vs stock |
+| Single-pass (patch 006, binding on) | server-dependent (see caveats) | **70 %** | **9.2 ± 0.5 core-s/GB** (3 runs) | **−51 % vs stock (≈ −11 % vs GSO v2)** |
+
+Separately, multi-stream IPv4 download with the binding on measured **828 Mbps at 86 % of
+one core (8.2 core-s/GB)**. Read the single-pass delta with the same discipline as the GSO
+rows: throughput stays server-dependent (no deterministic Mbps claim), the binding-on row
+has 3 runs against 5 for the reference rows, and the 9.2 ± 0.5 vs 10.3 ± 0.9 core-s/GB
+ranges slightly overlap — the improvement over GSO is real in mean CPU (70 % vs 85 % at
+comparable work) and consistent in direction, but it is a modest step (≈ −11 % core-s/GB),
+not the −45 % jump of the GSO patch. Upload was not accelerated and is not part of this
+row. Staged functional checks for this build (clean bind/unbind, traffic/DNS/DF ping, ICMP
+time-exceeded traceroute, 12 bind/unbind cycles under 6 parallel downloads with no
+warning/oops) are listed in `docs/SINGLE-PASS.md`; the remaining robustness items are in
+`docs/ROBUSTNESS-TODO.md`.
+
 ## Caveats
 
 * **Different servers/directions:** download used OVH, upload used Cloudflare. Throughput numbers
@@ -144,6 +174,13 @@ once — that is the configuration behind the v1/v2 rows above. See `docs/GSO-NO
   The trade-off is real: `rx-gro-list off` also drops the fraglist benefit for other forwarded
   traffic on the same physical device, so the non-MAP impact should be measured before making
   the toggle permanent on a shared device. Full analysis: `docs/GSO-NOTES.md`.
+* **Single-pass scope:** patch 006 accelerates download only and only for plain non-GSO
+  TCP/UDP in the MAP domain; GSO superpackets, ICMPv6, fragments, out-of-domain and
+  router-local traffic fall back to the stock/P4 paths, and upload is unchanged by
+  construction (it must translate after SNAT). The 9.2 core-s/GB row is therefore a
+  download-only, 3-run result; the robustness items that could change its interpretation
+  (external-source port-forward, soak, RPS, ICMPv6 errors, fragments, end-to-end
+  DNAT/MAC/DNS validation, IPv6-on-LAN) are tracked in `docs/ROBUSTNESS-TODO.md`.
 * **Line limits:** the test line is 1 Gbps down / 300 Mbps up. Download is server-limited in
   these runs (hence overlapping Mbps ranges); upload is link-limited at ~300 Mbps, so an upload
   CPU saving from GSO passthrough cannot be quantified on this line — only the mechanism
