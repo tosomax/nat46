@@ -13,12 +13,21 @@ is still open. Measurements are summarised in [BENCHMARKS.md](BENCHMARKS.md).
 
 On the validated target (OpenWrt 25.12.6 / mediatek-filogic, kernel
 6.12.112, MAP-T 1:1 with `map-wan6_4` on the `eth1.101` underlay),
-single-flow IPv4 download drops from **10.3 ± 0.9 core-s/GB** with the
-GSO patch (85 % of one core) to **9.2 ± 0.5 core-s/GB** with the
-single-pass fastpath enabled (70 % of one core, 3 runs), against
-**18.7 ± 1.5 core-s/GB** for verified pure stock. That is ≈ −11 % vs
-the GSO build and ≈ −51 % vs stock. Multi-stream IPv4 download
-measured 828 Mbps at 86 % of one core (8.2 core-s/GB). The gain is
+single-flow IPv4 download, on the official r5 battery (2026-12-12,
+same-version A/B toggling only the binding, 5 runs per arm), drops
+from **10.2 ± 0.9 core-s/GB** with the single-pass binding off
+(87 % ± 14 % of one core) to **8.9 ± 1.1 core-s/GB** with the
+single-pass fastpath enabled (87 % ± 21 % of one core), against
+**18.7 ± 1.5 core-s/GB** for verified pure stock (the earlier
+GSO-only build measured 10.3 ± 0.9 core-s/GB). That is **−13 % vs
+the same r5 build with the binding off** and ≈ −52 % vs stock.
+Multi-stream IPv4 download (4 connections, binding on) measured
+**873 ± 28 Mbps** at 101 % ± 11 % of one core (9.2 ± 0.7 core-s/GB).
+Throughput remains server-dependent (Mbps differences between
+configurations are inside the noise; core-s/GB is the robust
+signal — see [BENCHMARKS.md](BENCHMARKS.md)), and upload remains
+capped by the ~300 Mbps line, so no upload gain is demonstrable on
+this line. The gain is
 modest next to the GSO step because GSO superpackets deliberately
 take the fallback xmit path below; what the fastpath removes is the
 entire first IPv6 giro (routing lookup, IPv6 conntrack/FORWARD/
