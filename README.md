@@ -1,7 +1,8 @@
 # nat46 — CPU performance patches for OpenWrt 25.12.6 / MediaTek Filogic
 
 This repository is a **fork of [ayourtch/nat46](https://github.com/ayourtch/nat46)**, carrying a
-three-patch series that reduces the CPU cost of the NAT46 (MAP-T) datapath. The work is based on
+four-patch series (P1–P3 plus a GSO passthrough patch) that reduces the CPU cost of the NAT46
+(MAP-T) datapath. The work is based on
 upstream commit `04923c51039e8ca270c6f1dde3f04f3b36958089`, the source revision pinned by the
 OpenWrt `v25.12.6` `kmod-nat46` package Makefile, and was built and validated against the
 OpenWrt 25.12.6 SDK for `mediatek/filogic` (kernel 6.12.112).
@@ -30,7 +31,7 @@ NAT46 costs roughly **20–24 core-seconds per GB**. The stock datapath pays, fo
 The result is a CPU-bound IPv4 path (~470 Mbps with ~1.4–1.6 cores busy) while the same link
 carries ~600 Mbps of native IPv6 with less than 1 % of a core.
 
-## The three patches
+## The patch series
 
 Applied **in this order** on stock `04923c5` (they are not independent):
 
@@ -39,11 +40,13 @@ Applied **in this order** on stock `04923c5` (they are not independent):
 | P1 | `nat46: incremental L4 checksum for v4->v6 translation` | Remove the IPv4 pseudoheader and add the IPv6 one with ~19 `csum16_upd()` operations instead of a full-payload `csum_partial()`; fold the ICMP fixup delta; keep full recomputation for UDP checksum `0`/`0xffff` and for non-first fragments. | ~2–5 core-s/GB on the v4→v6 (upload) direction |
 | P2 | `nat46: RCU instance lookup on the datapath` | Replace the two per-packet mutexes with `rcu_read_lock()`/`rcu_dereference()`; copy-on-write config publication plus `synchronize_rcu()` in the control path. Also fixes the include-order issue of the instance-slot declaration. | ~1–3 core-s/GB, especially with multiple streams |
 | P3 | `nat46: in-place translation with ownership and bounds checks` | Translate in the received skb when it is not shared/cloned: `skb_push()/skb_pull()/skb_trim()` instead of copy + expand; snapshot `iphdr`/`ipv6hdr` before overwriting; explicit `-EINPROGRESS` ownership contract; `if/else if` in `nat46_netdev_xmit()`; copy fallback plus imported upstream bounds/IHL safety fixes; demote an always-on `nat46debug(0, ...)`. | ~6–12 core-s/GB, the largest single contributor |
+| P4 (GSO) | `nat46: GSO passthrough for TCP superpackets` | Declare minimal GSO features (`SG`, `IP_CSUM`, `IPV6_CSUM`, `TSO`, `TSO6`, `TSO_ECN`, `TSO_MANGLEID`; `hw`/`vlan` mirrored; `gso_max_size` 65575) and translate eligible TCP superpackets once: convert `gso_type` TCPV4↔TCPV6 (ECN preserved; `FIXEDID` only v4→v6, then dropped), install the new family's `CHECKSUM_PARTIAL` seed at the aggregate length; explicit segmentation fallback for every other GSO skb. Requires `rx-gro-list off` on the physical RX device (see below). | measured −35 % core-s/GB single-flow (below) |
 
-All three are plain `.patch` files under [`patches/`](patches/) as well as commits in the branch
+All four are plain `.patch` files under [`patches/`](patches/) as well as commits in the branch
 history. `tests/` contains the userspace Python/C models used during review (reproducible with
-Python 3 only): the checksum and in-place models pass 25,003 and 7,341 checks respectively. The patched module **was built
-successfully** with the 25.12.6 Filogic SDK; see [docs/BUILD.md](docs/BUILD.md).
+Python 3 only): the checksum, in-place and GSO models pass 25,003, 7,341 and 13,332 checks
+respectively. The patched module **was built successfully** with the 25.12.6 Filogic SDK; see
+[docs/BUILD.md](docs/BUILD.md) and [docs/GSO-NOTES.md](docs/GSO-NOTES.md).
 
 ## Measured results (A/B on the same router)
 
@@ -57,6 +60,32 @@ Method: 1 Hz sampler of `/proc/stat` on the router during 15 s download / 12–1
 CPU busy time normalised per transferred GB. Different endpoints and short windows make absolute
 Mbps indicative only; **core-s/GB is the robust signal**. Full data, an independent recomputation
 from the raw samples and the caveats are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+### GSO single-flow evolution (P4)
+
+Same router and sampler, single TCP IPv4 download stream (`curl -4`, 12 s windows, 5 runs,
+unthrottled public ISO mirror; see the updated methodology in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md)):
+
+| Configuration | CPU cost | CPU (1 core) | Throughput |
+|---|---|---|---|
+| Baseline P1+P2+P3 (no GSO passthrough) | 15.4 ± 0.7 core-s/GB | 139 % | 722 ± 138 Mbps |
+| GSO v1 (patch 004) | 10.0 ± 0.4 core-s/GB (**−35 %**) | 85 % | overlaps baseline (server-limited) |
+| GSO v2 (final patch 004) | 10.3 ± 0.9 core-s/GB (**≈ −33 %** vs baseline) | — | overlaps baseline (server-limited) |
+
+Multi-stream IPv4 download with GSO reached 870 ± 14 Mbps at 99 % of one core. Native IPv6 was
+unchanged where measured. Upload is not quantifiable on the 1 Gbps down / 300 Mbps up test line
+(the link, not the CPU, is the limiter there) — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for
+the caveats. The gain is a CPU-per-GB gain, not a claimed speed-up: throughput ranges overlap
+because they follow the remote server, while core-s/GB does not.
+
+**GRO fraglist prerequisite (important):** OpenWrt enables GRO fraglist by default
+(`rx-gro-list: on`). With it on, forwarded aggregates arrive at nat46 as
+`FRAGLIST|TCPVx` in `frag_list` and `validate_xmit_skb()` segments them *before* xmit, so the
+passthrough never triggers. Turning `rx-gro-list off` on the physical RX device makes classic
+GRO aggregates (`TCPVx[+ECN]`, `CHECKSUM_PARTIAL`) reach nat46 and be translated once.
+Persist it with [`scripts/10-nat46-gro-fraglist`](scripts/10-nat46-gro-fraglist) (hotplug,
+idempotent, no-op without `ethtool`); full analysis in [docs/GSO-NOTES.md](docs/GSO-NOTES.md).
 
 ## Quick build
 
@@ -92,10 +121,12 @@ Full runbook, verification commands, go/no-go table and "never do this" list:
 
 * Fragmented ICMPv4 was already broken on stock (100 % loss in the lab check); it is **not** a
   regression and is not fixed here.
-* GRO/GSO passthrough is **not** included. GRO is active on the target, so this is the most
-  promising next iteration — but it requires checksum/segment handling to be correct end-to-end.
+* GSO passthrough (P4) is TCP-only and needs `rx-gro-list off` on the physical RX device (see
+  above). Every other GSO type takes the explicit segmentation fallback and keeps the P1–P3
+  behaviour. Fraglist aggregates are deliberately not translated in place.
 * Pending: sustained insert/remove/config-under-traffic stress test, KASAN/KCSAN + lockdep run,
-  single-flow and jumbo-frame checks, and a long-duration soak.
+  jumbo-frame and long-duration soak checks, functional DF/PMTU, mixed TCP/UDP port-forward and
+  checksum-with-offloads-off tests, and a cold-boot validation of the fraglist hotplug script.
 * The `PKG_RELEASE:=2` line in the SDK Makefile is placed **after** the `KernelPackage` eval by
   upstream and therefore has no effect; the build script moves it before the eval. No Makefile
   source was changed in this fork.
@@ -104,10 +135,12 @@ Full runbook, verification commands, go/no-go table and "never do this" list:
 ## Layout
 
 ```
-patches/   three .patch files, applicable in sequence to stock 04923c5
-scripts/   staged test, firewall4 template snippet, anti-revert check, SDK helpers
-docs/      BUILD, RUNBOOK, BENCHMARKS, BLIND-PANEL
-nat46/     upstream source + the three optimisation commits
+patches/   four .patch files, applicable in sequence to stock 04923c5
+scripts/   staged test, firewall4 template snippet, anti-revert check, SDK helpers,
+           10-nat46-gro-fraglist hotplug (rx-gro-list off persistence)
+docs/      BUILD, RUNBOOK, BENCHMARKS, BLIND-PANEL, GSO-NOTES
+nat46/     upstream source + the four optimisation commits (P1, P2, P3, GSO)
+tests/     userspace checksum / in-place / GSO models
 ```
 
 ## License
