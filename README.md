@@ -40,7 +40,7 @@ Applied **in this order** on stock `04923c5` (they are not independent):
 | P1 | `nat46: incremental L4 checksum for v4->v6 translation` | Remove the IPv4 pseudoheader and add the IPv6 one with ~19 `csum16_upd()` operations instead of a full-payload `csum_partial()`; fold the ICMP fixup delta; keep full recomputation for UDP checksum `0`/`0xffff` and for non-first fragments. | ~2–5 core-s/GB on the v4→v6 (upload) direction |
 | P2 | `nat46: RCU instance lookup on the datapath` | Replace the two per-packet mutexes with `rcu_read_lock()`/`rcu_dereference()`; copy-on-write config publication plus `synchronize_rcu()` in the control path. Also fixes the include-order issue of the instance-slot declaration. | ~1–3 core-s/GB, especially with multiple streams |
 | P3 | `nat46: in-place translation with ownership and bounds checks` | Translate in the received skb when it is not shared/cloned: `skb_push()/skb_pull()/skb_trim()` instead of copy + expand; snapshot `iphdr`/`ipv6hdr` before overwriting; explicit `-EINPROGRESS` ownership contract; `if/else if` in `nat46_netdev_xmit()`; copy fallback plus imported upstream bounds/IHL safety fixes; demote an always-on `nat46debug(0, ...)`. | ~6–12 core-s/GB, the largest single contributor |
-| P4 (GSO) | `nat46: GSO passthrough for TCP superpackets` | Declare minimal GSO features (`SG`, `IP_CSUM`, `IPV6_CSUM`, `TSO`, `TSO6`, `TSO_ECN`, `TSO_MANGLEID`; `hw`/`vlan` mirrored; `gso_max_size` 65575) and translate eligible TCP superpackets once: convert `gso_type` TCPV4↔TCPV6 (ECN preserved; `FIXEDID` only v4→v6, then dropped), install the new family's `CHECKSUM_PARTIAL` seed at the aggregate length; explicit segmentation fallback for every other GSO skb. Requires `rx-gro-list off` on the physical RX device (see below). | measured −35 % core-s/GB single-flow (below) |
+| P4 (GSO) | `nat46: GSO passthrough for TCP superpackets` | Declare minimal GSO features (`SG`, `IP_CSUM`, `IPV6_CSUM`, `TSO`, `TSO6`, `TSO_ECN`, `TSO_MANGLEID`; `hw`/`vlan` mirrored; `gso_max_size` 65575) and translate eligible TCP superpackets once: convert `gso_type` TCPV4↔TCPV6 (ECN preserved; `FIXEDID` only v4→v6, then dropped), install the new family's `CHECKSUM_PARTIAL` seed at the aggregate length; explicit segmentation fallback for every other GSO skb. Requires `rx-gro-list off` on the physical RX device (see below). | measured −35 % core-s/GB vs P1+P2+P3 (−45 % vs verified stock), single-flow (below) |
 
 All four are plain `.patch` files under [`patches/`](patches/) as well as commits in the branch
 history. `tests/` contains the userspace Python/C models used during review (reproducible with
@@ -50,7 +50,7 @@ respectively. The patched module **was built successfully** with the 25.12.6 Fil
 
 ## Measured results (A/B on the same router)
 
-| Flow | Stock | Patched | CPU cost (stock → patched) |
+| Flow | Run A | Run B | CPU cost (run A → run B) |
 |---|---|---|---|
 | IPv4 download, 4 streams (OVH) | ~470 Mbps | ~559 Mbps | ~23.5 → ~16.7 core-s/GB (**−29 %**) |
 | IPv4 upload, 2 streams (Cloudflare) | CPU-bound | CPU-bound | ~22.4 → ~14.0 core-s/GB (**−38 %**) |
@@ -61,6 +61,11 @@ CPU busy time normalised per transferred GB. Different endpoints and short windo
 Mbps indicative only; **core-s/GB is the robust signal**. Full data, an independent recomputation
 from the raw samples and the caveats are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+Historical labelling note: run A/run B are the historical `bench3` sets formerly labelled
+stock/patched; run A was not a verified pure-stock measurement (see
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md)). The verified stock baseline for the GSO comparison
+is the single-flow stock row (18.7 core-s/GB) in the table below.
+
 ### GSO single-flow evolution (P4)
 
 Same router and sampler, single TCP IPv4 download stream (`curl -4`, 12 s windows, 5 runs,
@@ -69,15 +74,18 @@ unthrottled public ISO mirror; see the updated methodology in
 
 | Configuration | CPU cost | CPU (1 core) | Throughput |
 |---|---|---|---|
-| Baseline P1+P2+P3 (no GSO passthrough) | 15.4 ± 0.7 core-s/GB | 139 % | 722 ± 138 Mbps |
-| GSO v1 (patch 004) | 10.0 ± 0.4 core-s/GB (**−35 %**) | 85 % | overlaps baseline (server-limited) |
-| GSO v2 (final patch 004) | 10.3 ± 0.9 core-s/GB (**≈ −33 %** vs baseline) | — | overlaps baseline (server-limited) |
+| Stock (verified pure, 2026-12-12) | 18.7 ± 1.5 core-s/GB (reference) | 95 % ± 14 % | 407 ± 38 Mbps |
+| Baseline P1+P2+P3 (no GSO passthrough) | 15.4 ± 0.7 core-s/GB (−18 % vs stock) | 139 % | 722 ± 138 Mbps |
+| GSO v1 (patch 004) | 10.0 ± 0.4 core-s/GB (**−35 %** vs P1+P2+P3; −47 % vs stock) | 95 % | 772 ± 92 Mbps |
+| GSO v2 (final patch 004) | 10.3 ± 0.9 core-s/GB (**−45 %** vs stock; ≈ −33 % vs P1+P2+P3) | 85 % | 686 ± 82 Mbps (+69 % vs stock) |
 
-Multi-stream IPv4 download with GSO reached 870 ± 14 Mbps at 99 % of one core. Native IPv6 was
-unchanged where measured. Upload is not quantifiable on the 1 Gbps down / 300 Mbps up test line
-(the link, not the CPU, is the limiter there) — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for
-the caveats. The gain is a CPU-per-GB gain, not a claimed speed-up: throughput ranges overlap
-because they follow the remote server, while core-s/GB does not.
+Multi-stream IPv4 download with GSO reached 870 ± 14 Mbps at 99 % of one core (9.1 core-s/GB).
+Native IPv6 was unchanged where measured. Upload is not quantifiable on the 1 Gbps down /
+300 Mbps up test line (the link, not the CPU, is the limiter there) — see
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the caveats. The robust gain is CPU per GB
+(18.7 → 10.3 core-s/GB vs verified stock, −45 %; 15.4 → ~10 core-s/GB vs P1+P2+P3, −35 %),
+not a claimed deterministic speed-up: throughput follows the remote server (the P1+P2+P3 and
+GSO ranges overlap), while core-s/GB does not.
 
 **GRO fraglist prerequisite (important):** OpenWrt enables GRO fraglist by default
 (`rx-gro-list: on`). With it on, forwarded aggregates arrive at nat46 as

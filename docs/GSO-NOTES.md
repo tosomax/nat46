@@ -10,12 +10,18 @@ references are to mainline 6.12 plus the OpenWrt local patches noted inline.
 ## Result in one paragraph
 
 On a MAP-T 1:1 target (MediaTek Filogic, OpenWrt 25.12.6, kernel 6.12.112),
-single-flow TCP IPv4 download drops from **15.4 ± 0.7 core-s/GB** (P1+P2+P3
-baseline, 139 % of one core) to **10.0 ± 0.4 core-s/GB** with GSO v1
-(85 %, −35 %) and **10.3 ± 0.9 core-s/GB** with the final patch (GSO v2).
-Throughput ranges overlap (the remote server is the limiter); the robust
-claim is CPU per GB. Multi-stream download with GSO measured 870 ± 14 Mbps
-at 99 % of one core, and native IPv6 was unchanged where measured. Upload
+single-flow TCP IPv4 download drops from **18.7 ± 1.5 core-s/GB** (verified
+pure stock, 407 ± 38 Mbps, 95 % ± 14 % of one core, 1 s peak 140 %, max
+172 %) through **15.4 ± 0.7 core-s/GB** (P1+P2+P3 baseline, 139 %, peak
+197 %) to **10.0 ± 0.4 core-s/GB** with GSO v1 (772 ± 92 Mbps, 95 %, peak
+123 %, −35 % vs P1+P2+P3 and −47 % vs stock) and **10.3 ± 0.9 core-s/GB**
+with the final patch (GSO v2: 686 ± 82 Mbps, 85 %, peak 126 %). In short,
+stock → GSO v2 is **18.7 → 10.3 core-s/GB (−45 %)** with throughput
+407 → 686 Mbps (+69 %) in the 2026-12-12 runs. Throughput is
+server-variable (P1+P2+P3 and GSO ranges overlap; no deterministic
+speed-up is claimed); the robust claim is CPU per GB. Multi-stream
+download with GSO measured 870 ± 14 Mbps at 99 % of one core
+(9.1 core-s/GB), and native IPv6 was unchanged where measured. Upload
 cannot be quantified on a 1 Gbps down / 300 Mbps up line. The full gain
 appears only with GRO fraglist off on the physical RX device — see
 [The fraglist trap](#the-fraglist-trap-why-the-passthrough-did-not-trigger).
@@ -167,7 +173,8 @@ dmesg | grep 'GSO TCPv6 passthrough'          # debug level 2
 With the toggle off, aggregates are classic GRO (`TCPV6[+ECN]`,
 `CHECKSUM_PARTIAL`, payload in frags), satisfy the eligibility contract,
 and are translated once — this is the configuration behind the measured
-−35 %. Rollback of the toggle alone: `ethtool -K <rx-dev> rx-gro-list on`.
+−35 % vs P1+P2+P3 (−45 % vs verified stock). Rollback of the toggle alone:
+`ethtool -K <rx-dev> rx-gro-list on`.
 Runtime feature readback on the test target (`features = 0x20000000154813`
 with the high `GRO_FRAGLIST` bit inherited at registration) matched the
 declared set throughout, excluding stale-module / ethtool-toggle /
