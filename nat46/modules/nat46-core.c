@@ -17,6 +17,9 @@
  */
 
 #include <linux/version.h>
+#include <linux/if_packet.h>
+#include <linux/if_vlan.h>
+#include <net/dst.h>
 #include <net/route.h>
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4,19,0)
 #include <net/ipv6.h>
@@ -2140,6 +2143,247 @@ out:
   rcu_read_unlock();
   return err;
 }
+
+/*
+ * Single-pass download fastpath (experimental prototype, see DESIGN.md).
+ *
+ * Called from the NF_INET_PRE_ROUTING IPv6 hook registered at priority
+ * NF_IP6_PRI_CONNTRACK-50 (-250) in nat46-module.c: after the IPv6
+ * defrag hook (NF_IP6_PRI_CONNTRACK_DEFRAG, -400, verified in upstream
+ * net/ipv6/netfilter/nf_defrag_ipv6_hooks.c) and after raw (-300),
+ * before conntrack (-200). Fragments therefore arrive reassembled,
+ * exactly as they do today at routing time.
+ *
+ * The packet is translated v6->v4 in place (same conversion as the
+ * P3 path in nat46_ipv6_input() above, but without its GSO/fragment/
+ * ICMP generality) and reinjected with netif_receive_skb() on the
+ * nat46 device, so it enters the one remaining IPv4 giro
+ * (PREROUTING conntrack/DNAT -> routing -> FORWARD -> LAN) with
+ * skb->dev == nat46dev and skb->protocol == ETH_P_IP, exactly as it
+ * does today after netif_rx() from nat46_netdev_xmit().
+ *
+ * No re-entry into this hook is possible from the reinjection: the
+ * hook is registered only for NFPROTO_IPV6, the reinjected skb is
+ * ETH_P_IP on nat46dev (whose ifindex differs from the bound WAN
+ * underlay checked by the caller), and this function additionally
+ * refuses skb->dev == nat46dev. The caller also rejects a binding
+ * whose underlay is the nat46 device itself.
+ *
+ * Strict scope: only plain TCP/UDP, not fragmented, not GSO (plain
+ * or fraglist), not shared/cloned, not encapsulated, unicast host
+ * traffic whose src AND dst translate under this instance's rules
+ * (the MAP-domain match). Anything else returns 0 with the skb
+ * semantically untouched (pskb_may_pull() linearisation aside) and
+ * the caller NF_ACCEPTs, so the stock path (route to the nat46
+ * netdev -> nat46_ipv6_input()) handles it byte-identically:
+ * ICMP errors with inner packets, residual fragments, extension
+ * headers/ESP, GRO/GSO superpackets, native IPv6, traffic for
+ * the router, multicast, hairpin oddities.
+ *
+ * Checksum contract (mirrors the per-segment branches of
+ * nat46_ipv6_input() in this tree):
+ *  - CHECKSUM_PARTIAL: the field holds a seed (~pseudoheader), not
+ *    a complete checksum, so the incremental helpers must NOT be
+ *    applied to it. The seed is validated first (csum_offset at
+ *    the L4 check field, csum_start exactly at the plain L4
+ *    header, whole L4 header linear); any mismatch returns 0
+ *    before the commit point. A valid seed is replaced from
+ *    scratch with the IPv4 seed ~csum_tcpudp_magic() and
+ *    ip_summed/csum_start/csum_offset are re-stamped for the
+ *    IPv4 layout after the header pull.
+ *  - otherwise (NONE/COMPLETE/UNNECESSARY): the field holds a
+ *    complete checksum and is transformed incrementally exactly
+ *    as P1/P3 do. After translation ip_summed is forced to
+ *    CHECKSUM_NONE and skb->csum is cleared: an UNNECESSARY claim
+ *    from the WAN driver/GRO referred to validation of the *v6*
+ *    checksum and a COMPLETE skb->csum was computed over the v6
+ *    layout, so neither claim survives translation. Forwarded
+ *    packets pay nothing for this (the v4 forward path does not
+ *    validate L4 checksums); locally delivered packets are
+ *    revalidated by the v4 stack. This is stricter than the
+ *    stock path, which propagates ip_summed unchanged.
+ *
+ * Returns 1 when the skb was consumed by netif_receive_skb()
+ * (caller must return NF_STOLEN), 0 when not handled (caller
+ * must NF_ACCEPT).
+ */
+int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev)
+{
+  nat46_instance_t *nat46;
+  struct ipv6hdr *ip6h;
+  struct ipv6hdr v6hdr_saved;
+  struct iphdr *iph;
+  __u32 v4saddr, v4daddr;
+  u16 proto;
+  u16 l3_payload_len;
+  u16 l4_hdrlen;
+  int partial;
+  int csum_off;
+  int ret = 0;
+
+  if (!nat46dev)
+    return 0;
+
+  rcu_read_lock();
+  nat46 = nat46_get_instance_rcu(nat46dev);
+  if (!nat46)
+    goto out;
+
+  /* Anti-loop belt (see header comment) plus the strict scope:
+   * cloned/shared skbs are rewritten only on a copy by the stock
+   * path; packet-list, GSO superpackets (no GSO translation here;
+   * the stock xmit path segments or passes them through), fraglist
+   * GRO, non-host traffic, skbs still carrying an 802.1Q tag
+   * (already consumed by vlan_do_receive before PRE_ROUTING),
+   * encapsulated/remote-csum/nested-checksum skbs and skbs that
+   * already carry a dst all take the stock path. */
+  if (unlikely(skb_shared(skb) || skb_cloned(skb) || skb->next ||
+               skb_is_gso(skb) || skb_has_frag_list(skb) ||
+               skb->pkt_type != PACKET_HOST ||
+               skb_vlan_tag_present(skb) ||
+               skb->protocol != htons(ETH_P_IPV6) ||
+               skb->dev == nat46dev ||
+               skb->encapsulation || skb->remcsum_offload ||
+               skb->csum_not_inet || skb->csum_level ||
+               skb_dst(skb) ||
+               skb->len < (int)sizeof(struct ipv6hdr)))
+    goto out;
+
+  if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
+    goto out;
+  /* Defensive: at PRE_ROUTING the network header is the IPv6 header;
+   * reset it ourselves so ipv6_hdr() does not depend on the caller path. */
+  skb_reset_network_header(skb);
+  ip6h = ipv6_hdr(skb);
+
+  if (ip6_input_not_interested(nat46, ip6h, skb))
+    goto out;
+
+  proto = ip6h->nexthdr;
+  /* Only plain TCP/UDP: fragments (44, residual), ICMPv6 errors and
+   * echo, extension headers, ESP/AH/GRE... stay on the stock path. */
+  if (proto != NEXTHDR_TCP && proto != NEXTHDR_UDP)
+    goto out;
+  l4_hdrlen = (proto == NEXTHDR_TCP) ? sizeof(struct tcphdr)
+                                      : sizeof(struct udphdr);
+
+  if ((ipv6_addr_type(&ip6h->saddr) & (IPV6_ADDR_LINKLOCAL | IPV6_ADDR_MULTICAST)) ||
+      (ipv6_addr_type(&ip6h->daddr) & (IPV6_ADDR_LINKLOCAL | IPV6_ADDR_MULTICAST)))
+    goto out;
+
+  l3_payload_len = ntohs(ip6h->payload_len);
+  /* IPv4 tot_len is 16 bit: refuse anything that would wrap; the
+   * L4 header must fit inside the declared payload (the stock
+   * per-protocol branches check the same bounds). */
+  if (l3_payload_len > 65515 || l3_payload_len < l4_hdrlen)
+    goto out;
+
+  if (!pskb_may_pull(skb, sizeof(struct ipv6hdr) + l4_hdrlen))
+    goto out;
+  ip6h = ipv6_hdr(skb); /* pskb_may_pull() may have reallocated the head */
+
+  /* CHECKSUM_PARTIAL seed validation (see header comment). Done
+   * before the commit point: any mismatch falls back untouched. */
+  partial = (skb->ip_summed == CHECKSUM_PARTIAL);
+  if (partial) {
+    if (skb->csum_offset != ((proto == NEXTHDR_TCP)
+                                 ? (u16)offsetof(struct tcphdr, check)
+                                 : (u16)offsetof(struct udphdr, check)))
+      goto out;
+    csum_off = skb_checksum_start_offset(skb);
+    if (csum_off != skb_network_offset(skb) + (int)sizeof(struct ipv6hdr))
+      goto out;
+    if (csum_off + l4_hdrlen > (int)skb_headlen(skb))
+      goto out;
+  }
+
+  /* The MAP-domain match: dst via the local rule, src via the remote
+   * rule. Read-only on the skb; no match -> stock path (native IPv6,
+   * router-local traffic, wrong pair group). */
+  if (!pairs_xlate_v6_to_v4_outer(nat46, ip6h, proto, &v4saddr, &v4daddr))
+    goto out;
+
+  /* ---- commit point: non-cloned verified, head pulled, nothing below
+   * can fail. Same L4 checksum update as the P3 stock path, with
+   * the CHECKSUM_PARTIAL seed case handled as in nat46_ipv6_input(). ---- */
+  if (proto == NEXTHDR_TCP) {
+    struct tcphdr *th = add_offset(ip6h, sizeof(struct ipv6hdr));
+    if (partial) {
+      th->check = ~csum_tcpudp_magic(v4saddr, v4daddr,
+                                     l3_payload_len, IPPROTO_TCP, 0);
+    } else {
+      u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr,
+                                   l3_payload_len, NEXTHDR_TCP, th->check);
+      th->check = csum_tcpudp_remagic(v4saddr, v4daddr, l3_payload_len,
+                                      NEXTHDR_TCP, sum1);
+    }
+  } else {
+    struct udphdr *udp = add_offset(ip6h, sizeof(struct ipv6hdr));
+    if (partial) {
+      udp->check = ~csum_tcpudp_magic(v4saddr, v4daddr,
+                                      l3_payload_len, IPPROTO_UDP, 0);
+    } else if (!((udp->check == 0) && zero_csum_pass)) {
+      u16 sum1 = csum_ipv6_unmagic(nat46, &ip6h->saddr, &ip6h->daddr,
+                                   l3_payload_len, NEXTHDR_UDP, udp->check);
+      udp->check = csum_tcpudp_remagic(v4saddr, v4daddr, l3_payload_len,
+                                       NEXTHDR_UDP, sum1);
+    }
+  }
+
+  memset(IPCB(skb), 0, sizeof(struct inet_skb_parm));
+  nf_reset_ct(skb);
+  skb_dst_drop(skb);
+  v6hdr_saved = *ip6h;
+
+  /* Non-fragmented, non-ICMP: header shrinks 40 -> 20, no tail trim. */
+  skb_pull(skb, IPV6V4HDRDELTA);
+  skb_reset_network_header(skb);
+  skb_set_transport_header(skb, IPV4HDRSIZE);
+
+  iph = ip_hdr(skb);
+  fill_v4hdr_from_v6hdr(iph, &v6hdr_saved, v4saddr, v4daddr,
+                        get_next_ip_id(), htons(IP_DF), proto,
+                        l3_payload_len);
+  skb->protocol = htons(ETH_P_IP);
+  /* fw4 zone matching (iifname "map-wan6_4") must see the nat46 device,
+   * exactly as after netif_rx() in the stock path. */
+  skb->dev = nat46dev;
+
+  /* Re-stamp the checksum state for the IPv4 layout (see header). */
+  if (partial) {
+    skb->ip_summed = CHECKSUM_PARTIAL;
+    skb->csum_start = skb_transport_header(skb) - skb->head;
+    skb->csum_offset = (proto == NEXTHDR_TCP)
+                           ? offsetof(struct tcphdr, check)
+                           : offsetof(struct udphdr, check);
+  } else {
+    skb->ip_summed = CHECKSUM_NONE;
+    skb->csum = 0;
+  }
+
+  nat46_netdev_count_xmit(skb, nat46dev);
+  /* Reinjection. ip_rcv()/ip6_rcv() are not exported in 6.12
+   * (verified in Module.symvers); netif_receive_skb() is
+   * EXPORT_SYMBOL. It is documented for softirq context with
+   * interrupts enabled, which is where PRE_ROUTING hooks run on
+   * the RX path. Normally it processes the packet synchronously
+   * on this CPU (no RPS queue configured -> rps branch in
+   * netif_receive_skb_internal() is not taken); if RPS is ever
+   * enabled it instead enqueues to the backlog -- ownership is
+   * transferred either way, so NF_STOLEN stays correct. The RCU
+   * sections are nested (this function's lock inside the
+   * caller's, nf_hook's and __netif_receive_skb_core's): legal
+   * for rcu_read_lock(), and the outermost section is what a
+   * concurrent nat46_netdev_destroy() synchronize_rcu()s
+   * against before freeing nat46dev. */
+  netif_receive_skb(skb);
+  ret = 1;
+
+out:
+  rcu_read_unlock();
+  return ret;
+}
+
 static void ip6_update_csum(struct sk_buff * skb, struct ipv6hdr * ip6hdr, int do_atomic_frag,
                             __be32 v4saddr, __be32 v4daddr)
 {

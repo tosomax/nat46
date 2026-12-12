@@ -257,6 +257,11 @@ err:
 
 static void nat46_netdev_destroy(struct net_device *dev)
 {
+	/* Drop any single-pass fastpath binding pointing at this device
+	 * BEFORE unregister/free: the PRE_ROUTING hook dereferences the
+	 * stored pointer inside an RCU section, and the unbind's
+	 * synchronize_rcu() is what makes the free below safe. */
+	nat46_fastpath_unbind_dev(dev_net(dev), dev);
 	dev->flags &= ~IFF_UP;
 	netif_stop_queue(dev);
 	netdev_nat46_set_instance(dev, NULL);
@@ -268,6 +273,30 @@ static void nat46_netdev_destroy(struct net_device *dev)
 static int is_nat46(struct net_device *dev) {
 	nat46_netdev_priv_t *priv = netdev_priv(dev);
 	return (priv && (NAT46_DEVICE_SIGNATURE == priv->sig));
+}
+
+struct net_device *nat46_lookup_dev(struct net *net, char *name, int nat46_only)
+{
+	struct net_device *dev;
+	struct net_device *out = NULL;
+
+	if (!net || !name)
+		return NULL;
+	dev_lock_list();
+	dev = first_net_device(net);
+	while (dev) {
+		if ((0 == strcmp(dev->name, name)) && (!nat46_only || is_nat46(dev))) {
+			/* A device still linked in dev_base holds a reference
+			 * from registration, so this increment (same pattern as
+			 * dev_get_by_name()) cannot resurrect a dying device. */
+			dev_hold(dev);
+			out = dev;
+			break;
+		}
+		dev = next_net_device(dev);
+	}
+	dev_unlock_list();
+	return out;
 }
 
 static struct net_device *find_dev(struct net *net, char *name) {

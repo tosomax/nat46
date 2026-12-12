@@ -70,6 +70,15 @@ typedef struct {
 int nat46_ipv6_input(struct sk_buff *old_skb);
 int nat46_ipv4_input(struct sk_buff *old_skb);
 
+/* Single-pass download fastpath (experimental prototype, see DESIGN.md):
+ * translate an IPv6 packet in place from a NF_INET_PRE_ROUTING hook and
+ * reinject it as IPv4 on @nat46dev via netif_receive_skb(). Returns 1 if
+ * the skb was consumed (the hook must then return NF_STOLEN), 0 if the
+ * packet was left untouched and the caller must NF_ACCEPT it so the stock
+ * path delivers it to nat46_ipv6_input() via the route to the nat46 dev.
+ * Caller must hold rcu_read_lock() (the instance is looked up under RCU). */
+int nat46_v6_fastpath(struct sk_buff *skb, struct net_device *nat46dev);
+
 int nat46_set_ipair_config(nat46_instance_t *nat46, int ipair, char *buf, int count);
 int nat46_set_config(nat46_instance_t *nat46, char *buf, int count);
 
