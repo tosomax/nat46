@@ -42,7 +42,7 @@ Applied **in this order** on stock `04923c5` (they are not independent):
 | P2 | `nat46: RCU instance lookup on the datapath` | Replace the two per-packet mutexes with `rcu_read_lock()`/`rcu_dereference()`; copy-on-write config publication plus `synchronize_rcu()` in the control path. Also fixes the include-order issue of the instance-slot declaration. | ~1–3 core-s/GB, especially with multiple streams |
 | P3 | `nat46: in-place translation with ownership and bounds checks` | Translate in the received skb when it is not shared/cloned: `skb_push()/skb_pull()/skb_trim()` instead of copy + expand; snapshot `iphdr`/`ipv6hdr` before overwriting; explicit `-EINPROGRESS` ownership contract; `if/else if` in `nat46_netdev_xmit()`; copy fallback plus imported upstream bounds/IHL safety fixes; demote an always-on `nat46debug(0, ...)`. | ~6–12 core-s/GB, the largest single contributor |
 | P4 (GSO) | `nat46: GSO passthrough for TCP superpackets` | Declare minimal GSO features (`SG`, `IP_CSUM`, `IPV6_CSUM`, `TSO`, `TSO6`, `TSO_ECN`, `TSO_MANGLEID`; `hw`/`vlan` mirrored; `gso_max_size` 65575) and translate eligible TCP superpackets once: convert `gso_type` TCPV4↔TCPV6 (ECN preserved; `FIXEDID` only v4→v6, then dropped), install the new family's `CHECKSUM_PARTIAL` seed at the aggregate length; explicit segmentation fallback for every other GSO skb. Requires `rx-gro-list off` on the physical RX device (see below). | measured −35 % core-s/GB vs P1+P2+P3 (−45 % vs verified stock), single-flow (below) |
-| P5 (single-pass, patch 006) | `nat46: single-pass fastpath for MAP-T download` | Download-only hook at IPv6 PRE_ROUTING −250 (after defrag −400 and raw −300, before conntrack −200): translate plain non-GSO TCP/UDP in the MAP domain in place and reinject with `netif_receive_skb()` as IPv4 on `map-wan6_4`, skipping the IPv6 routing/FORWARD/xmit giro; runtime binding via `/proc/net/nat46/control` (`wan`/`nowan`); total `NF_ACCEPT` fallback for ICMPv6, fragments, GSO, out-of-domain, router-local, multicast, cloned skbs, extension headers/ESP and hairpin oddities. Upload is not accelerated (must translate after SNAT). See [docs/SINGLE-PASS.md](docs/SINGLE-PASS.md). | measured 9.2 ± 0.5 core-s/GB single-flow (−11 % vs GSO 10.3 ± 0.9; −51 % vs stock 18.7 ± 1.5), below |
+| P5 (single-pass, patch 006) | `nat46: single-pass fastpath for MAP-T download` | Download-only hook at IPv6 PRE_ROUTING −250 (after defrag −400 and raw −300, before conntrack −200): translate plain non-GSO TCP/UDP in the MAP domain in place and reinject with `netif_receive_skb()` as IPv4 on `map-wan6_4`, skipping the IPv6 routing/FORWARD/xmit giro; runtime binding via `/proc/net/nat46/control` (`wan`/`nowan`); total `NF_ACCEPT` fallback for ICMPv6, fragments, GSO, out-of-domain, router-local, multicast, cloned skbs, extension headers/ESP and hairpin oddities. Upload is not accelerated (must translate after SNAT). See [docs/SINGLE-PASS.md](docs/SINGLE-PASS.md). | measured **8.9 ± 1.1 core-s/GB** single-flow binding-on vs **10.2 ± 0.9** same build binding-off (**−13 %** same-version A/B; −52 % vs stock 18.7 ± 1.5), multi-stream 873 ± 28 Mbps, below |
 
 All five are plain `.patch` files under [`patches/`](patches/) as well as commits in the branch
 history. `tests/` contains the userspace Python/C models used during review (reproducible with
@@ -102,20 +102,27 @@ idempotent, no-op without `ethtool`); full analysis in [docs/GSO-NOTES.md](docs/
 
 Experimental download-only fastpath, off until bound at runtime
 (`wan map-wan6_4 eth1.101` on `/proc/net/nat46/control`; persisted by
-[`scripts/20-nat46-singlepass`](scripts/20-nat46-singlepass)). Same single-flow harness
-(3 runs for this row):
+[`scripts/20-nat46-singlepass`](scripts/20-nat46-singlepass)). Official battery
+(2026-12-12) on the definitively installed `kmod-nat46 -r5` build, same single-flow harness
+(5 runs per download configuration); the A/B toggled only the binding, in the same session,
+on the same module:
 
 | Configuration | CPU cost | CPU (1 core) | Throughput |
 |---|---|---|---|
 | Stock (verified pure) | 18.7 ± 1.5 core-s/GB (reference) | 95 % ± 14 % | 407 ± 38 Mbps |
 | GSO v2 (final patch 004) | 10.3 ± 0.9 core-s/GB (−45 % vs stock) | 85 % | 686 ± 82 Mbps |
-| Single-pass (patch 006, binding on) | **9.2 ± 0.5 core-s/GB** (−51 % vs stock, ≈ −11 % vs GSO) | **70 %** | server-dependent |
+| r5, single-pass OFF (same build, binding removed) | 10.2 ± 0.9 core-s/GB (−45 % vs stock) | 87 % ± 14 % | 687 Mbps |
+| r5, single-pass ON (patch 006, binding on) | **8.9 ± 1.1 core-s/GB** (**−13 % vs OFF same build**; −52 % vs stock) | 87 % ± 21 % | 773 Mbps |
 
-Multi-stream IPv4 download with the binding measured 828 Mbps at 86 % of one core
-(8.2 core-s/GB). GSO superpackets take the fallback xmit path and keep the P4 behaviour;
-upload is unchanged. Design, checksum contract, closed verification gates and staged-test
-results: [docs/SINGLE-PASS.md](docs/SINGLE-PASS.md); remaining robustness tests:
-[docs/ROBUSTNESS-TODO.md](docs/ROBUSTNESS-TODO.md).
+Multi-stream (4 connections) IPv4 download with the binding measured **873 ± 28 Mbps** at
+101 % ± 11 % of one core (9.2 ± 0.7 core-s/GB). Upload (2 connections, Cloudflare, 3 runs)
+measured ~260 Mbps at 49–56 % of one core (17–20 core-s/GB) — capped by the ~300 Mbps line,
+so no upload gain is demonstrable here. Throughput differences between configurations are
+inside server noise; core-s/GB is the robust signal, and there is no native-IPv6 control in
+this battery (IPv6 disabled on the client's LAN). GSO superpackets take the fallback xmit
+path and keep the P4 behaviour; upload is unchanged. Design, checksum contract, closed
+verification gates and staged-test results: [docs/SINGLE-PASS.md](docs/SINGLE-PASS.md);
+remaining robustness tests: [docs/ROBUSTNESS-TODO.md](docs/ROBUSTNESS-TODO.md).
 
 ## Quick build
 

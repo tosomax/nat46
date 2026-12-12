@@ -114,32 +114,46 @@ classic GRO aggregates (`TCPVx[+ECN]`, `CHECKSUM_PARTIAL`) arrive whole and are 
 once — that is the configuration behind the v1/v2 rows above. See `docs/GSO-NOTES.md` and
 `scripts/10-nat46-gro-fraglist`.
 
-## Single-pass download — single-flow evolution (P5, patch 006)
+## Single-pass download — official r5 battery (P5, patch 006)
 
-The single-pass build was measured with the same single-flow harness as the GSO rows above
-(one TCP connection, `curl -4`, 12 s windows, same 1 Hz `/proc/stat` sampler on the router
-with ~2 s pre-roll, core-s/GB computed the same way), but with **3 runs** instead of 5 for
-the new configuration and with the runtime binding on
-(`wan map-wan6_4 eth1.101` on `/proc/net/nat46/control`). Everything else (router, sampler,
-`rx-gro-list off`, fw4 setup) was held identical; only the loaded `nat46.ko` and the binding
-state changed. The fastpath is download-only and excludes GSO superpackets by design, so
-this row measures plain-segment download with the IPv6 giro skipped, while superpackets
-keep the patch-004 xmit behaviour.
+This section supersedes the provisional 3-run single-pass row previously reported here. The
+numbers below are the official battery run on 2026-12-12 against the definitively installed
+build, `kmod-nat46 -r5` (= P1+P2+P3+P4 GSO + single-pass patch 006), with the method
+unchanged from the GSO rows above: `singleflow-v4.sh` shape, TCP IPv4 download (`curl -4`)
+from an unthrottled public Ubuntu ISO mirror, no rate limiting, 12 s per run, 5 runs per
+download configuration, the router `/proc/stat` sampler at 1 Hz, and core-s/GB computed as
+busy ticks/100 per (decimal) GB transferred. The environment was held fixed
+(`packet_steering=2`, `rx-gro-list off` persistent, the fw4 patch present, offloads off).
+Crucially, the ON/OFF A/B was done in the same session on the same r5 module, toggling only
+the single-pass binding via `/proc/net/nat46/control` (`wan` / `nowan`): the OFF row is the
+identical build with the binding removed, not an older module. The fastpath is download-only
+and excludes GSO superpackets by design, so the single-flow rows measure plain-segment
+download with the IPv6 giro skipped, while superpackets keep the patch-004 xmit behaviour.
 
-| Configuration (single TCP IPv4 download, MAP-T 1:1) | Throughput | CPU (mean, % of 1 core) | CPU cost | Δ vs verified stock |
-|---|---|---|---|---|
-| Stock (verified pure, 2026-12-12) | 407 ± 38 Mbps | 95 % ± 14 % | 18.7 ± 1.5 core-s/GB | — (reference) |
-| GSO v2 (final patch 004, binding n/a) | 686 ± 82 Mbps | 85 % | 10.3 ± 0.9 core-s/GB | −45 % vs stock |
-| Single-pass (patch 006, binding on) | server-dependent (see caveats) | **70 %** | **9.2 ± 0.5 core-s/GB** (3 runs) | **−51 % vs stock (≈ −11 % vs GSO v2)** |
+| Configuration | Runs | Throughput | CPU (mean, % of 1 core) | 1 s peak | CPU cost | Δ |
+|---|---|---|---|---|---|---|
+| Stock, verified pure, single-flow (reference, same harness) | 5 | 407 ± 38 Mbps | 95 % ± 14 % | 140 % (max 172 %) | 18.7 ± 1.5 core-s/GB | — (reference) |
+| GSO v2, final patch 004, single-flow (previous session, binding n/a) | 5 | 686 ± 82 Mbps | 85 % | 126 % | 10.3 ± 0.9 core-s/GB | −45 % vs stock |
+| r5 single-pass **OFF**, single-flow (same build, binding removed) | 5 | 687 Mbps | 87 % ± 14 % | 131 % (max 162 %) | 10.2 ± 0.9 core-s/GB | −45 % vs stock |
+| r5 single-pass **ON**, single-flow (same build, binding on) | 5 | 773 Mbps | 87 % ± 21 % | 121 % (max 143 %) | **8.9 ± 1.1 core-s/GB** | **−13 % vs OFF (same build)**; −52 % vs stock |
+| r5 single-pass ON, multi-stream (4 connections) | 5 | 873 ± 28 Mbps | 101 % ± 11 % | 140 % (max 153 %) | 9.2 ± 0.7 core-s/GB | — |
+| r5 upload probe (2 connections, Cloudflare) | 3 | ~260 Mbps | 49–56 % | — | 17–20 core-s/GB | n/a (line-limited, see below) |
 
-Separately, multi-stream IPv4 download with the binding on measured **828 Mbps at 86 % of
-one core (8.2 core-s/GB)**. Read the single-pass delta with the same discipline as the GSO
-rows: throughput stays server-dependent (no deterministic Mbps claim), the binding-on row
-has 3 runs against 5 for the reference rows, and the 9.2 ± 0.5 vs 10.3 ± 0.9 core-s/GB
-ranges slightly overlap — the improvement over GSO is real in mean CPU (70 % vs 85 % at
-comparable work) and consistent in direction, but it is a modest step (≈ −11 % core-s/GB),
-not the −45 % jump of the GSO patch. Upload was not accelerated and is not part of this
-row. Staged functional checks for this build (clean bind/unbind, traffic/DNS/DF ping, ICMP
+The same-build A/B is the headline single-pass result: **8.9 ± 1.1 vs 10.2 ± 0.9 core-s/GB,
+−13 %**, toggling only the binding in one session. The OFF row also agrees within noise with
+the earlier GSO v2 row (10.3 ± 0.9 core-s/GB, different session/module), which is the expected
+sanity check: with no binding, r5 should cost what patch 004 alone cost. Against verified
+stock (18.7 ± 1.5) the ON row is −52 %. Read this with the same discipline as the GSO rows:
+throughput follows the remote server, so the 773 vs 687 Mbps ON/OFF difference (and the
+873 Mbps multi-stream figure) sit inside cross-configuration server noise and are **not** a
+deterministic speed claim; core-s/GB is the robust signal because it normalises CPU work to
+the bytes actually moved, even though the ±1.1 / ±0.9 ranges slightly overlap and the mean
+CPU is the same 87 % in both arms of the A/B. The upload probe (~260 Mbps, capped by the
+~300 Mbps line, 49–56 % of one core, 17–20 core-s/GB varying with the server) shows no
+demonstrable upload gain on this line — upload is not accelerated by patch 006 and is
+link-limited here (see Caveats). There is no native-IPv6 control row in this battery: IPv6
+was disabled on the client's LAN, so no comparable native measurement exists for these runs.
+Staged functional checks for this build (clean bind/unbind, traffic/DNS/DF ping, ICMP
 time-exceeded traceroute, 12 bind/unbind cycles under 6 parallel downloads with no
 warning/oops) are listed in `docs/SINGLE-PASS.md`; the remaining robustness items are in
 `docs/ROBUSTNESS-TODO.md`.
@@ -177,17 +191,23 @@ warning/oops) are listed in `docs/SINGLE-PASS.md`; the remaining robustness item
 * **Single-pass scope:** patch 006 accelerates download only and only for plain non-GSO
   TCP/UDP in the MAP domain; GSO superpackets, ICMPv6, fragments, out-of-domain and
   router-local traffic fall back to the stock/P4 paths, and upload is unchanged by
-  construction (it must translate after SNAT). The 9.2 core-s/GB row is therefore a
-  download-only, 3-run result; the robustness items that could change its interpretation
+  construction (it must translate after SNAT). The 8.9 core-s/GB ON row is therefore a
+  download-only result (5 runs, with the same-build OFF A/B at 10.2 ± 0.9 core-s/GB; see the
+  P5 section above); the robustness items that could change its interpretation
   (external-source port-forward, soak, RPS, ICMPv6 errors, fragments, end-to-end
   DNAT/MAC/DNS validation, IPv6-on-LAN) are tracked in `docs/ROBUSTNESS-TODO.md`.
 * **Line limits:** the test line is 1 Gbps down / 300 Mbps up. Download is server-limited in
-  these runs (hence overlapping Mbps ranges); upload is link-limited at ~300 Mbps, so an upload
-  CPU saving from GSO passthrough cannot be quantified on this line — only the mechanism
+  these runs (hence overlapping Mbps ranges, inside the noise between configurations);
+  core-s/GB remains the robust metric. Upload is link-limited at ~300 Mbps: in the official
+  r5 battery the 2-connection Cloudflare probe measured ~260 Mbps at 49–56 % of one core
+  (17–20 core-s/GB over 3 runs, varying with the server), so no upload CPU saving — from GSO
+  passthrough or otherwise — can be quantified or claimed on this line, only the mechanism
   (aggregates now crossing the MAP device whole, in both directions by the same eligibility
   rules) is documented. Symmetric links would be needed to measure the upload gain.
-* **Scope of the single-flow runs:** download only, TCP bulk only. The v4→v6 direction shares
-  the eligibility and seed logic but was not benchmarked single-flow; fragments, ICMP errors
+* **Scope of the official runs:** download shapes (single-flow ON/OFF A/B plus a 4-stream
+  run) and a 2-connection upload probe, TCP bulk only; no native-IPv6 control was measured
+  in this battery (IPv6 disabled on the client's LAN). The v4→v6 direction shares the
+  eligibility and seed logic but was not benchmarked single-flow; fragments, ICMP errors
   and UDP keep the historical per-segment paths (with the linearisation guards patch 004 adds
   for `NETIF_F_SG`). Bulk throughput runs do not prove DF/PMTU, mixed port-forward or
   offloads-off correctness — those functional gates remain listed in `docs/GSO-NOTES.md`.
