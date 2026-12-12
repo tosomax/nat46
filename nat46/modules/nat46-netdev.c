@@ -131,6 +131,18 @@ static void nat46_netdev_setup(struct net_device *dev)
 	dev->hard_header_len = 0;
 	dev->addr_len = 0;
 	dev->mtu = 16384; /* iptables does reassembly. Rather than using ETH_DATA_LEN, let's try to get as much mileage as we can with the Linux stack */
+	/* Worst v4->v6 growth: a 40-byte IPv6 header (+8-byte frag
+	 * header, only for fragmented traffic which never takes the
+	 * GSO path) replacing a minimum 20-byte IPv4 header. */
+	dev->needed_headroom = IPV6HDRSIZE + 8 - IPV4HDRSIZE;
+	/* Largest aggregate either family can carry in its 16-bit
+	 * length field, plus its header. The defaults left by
+	 * alloc_netdev (65536 for both) would make
+	 * validate_xmit_skb() segment a maximum-size IPv6 aggregate
+	 * (65535 + 40 bytes) before xmit; the datapath still guards
+	 * the v6->v4 total-length overflow explicitly. */
+	dev->gso_max_size = 65535 + IPV6HDRSIZE;
+	dev->gso_ipv4_max_size = 65535 + IPV4HDRSIZE;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6,12,0)
 	dev->features = NETIF_F_NETNS_LOCAL;
 #elif LINUX_VERSION_CODE < KERNEL_VERSION(6,15,0)
@@ -138,6 +150,52 @@ static void nat46_netdev_setup(struct net_device *dev)
 #else
 	dev->netns_immutable = true;
 #endif
+	/* GSO passthrough (patch 004). Without these, validate_xmit_skb()
+	 * segments every GRO/TSO superpacket on this device before
+	 * xmit and each segment pays the full translation plus a second
+	 * stack traversal. The set is deliberately minimal:
+	 *  - NETIF_F_SG: superpackets stay non-linear (payload frags are
+	 *    never touched; only the fixed headers are pulled linear).
+	 *  - NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM (not HW_CSUM): required
+	 *    for harmonize_features() to keep the GSO mask at all, and
+	 *    they make skb_csum_hwoffload_help() leave CHECKSUM_PARTIAL
+	 *    TCP/UDP packets alone (csum_offset check) instead of
+	 *    completing the checksum over the payload here. Other
+	 *    protocols/offsets still get the software completion, as
+	 *    before. The datapath handles PARTIAL by translating the
+	 *    seed (non-GSO) or rewriting it (GSO).
+	 *  - NETIF_F_TSO | NETIF_F_TSO6 | NETIF_F_TSO_ECN: exactly the
+	 *    gso_type bits the datapath converts (TCPV4<->TCPV6, ECN
+	 *    preserved). No GSO_ROBUST (DODGY), no GSO_UDP_L4, no SCTP
+	 *    and no FRAGLIST: skbs with those types are segmented by
+	 *    validate_xmit_skb() before xmit, i.e. they keep today's
+	 *    behaviour by construction.
+	 *  - NETIF_F_TSO_MANGLEID: needed so that TCPV4|FIXEDID skbs
+	 *    reach xmit at all. net_gso_ok() requires every gso_type
+	 *    bit to have a matching feature bit, and tcp4_gro_complete()
+	 *    sets FIXEDID on ordinary DF client aggregates (shared IP
+	 *    ID); without this bit validate_xmit_skb() segments every
+	 *    such upload superpacket before nat46 sees it. This is
+	 *    safe here: gso_features_check() strips MANGLEID again for
+	 *    non-DF TCPv4 (those keep the segmented behaviour), the
+	 *    datapath accepts FIXEDID only in the v4->v6 direction and
+	 *    drops the bit in the conversion (IPv6 has no ID field),
+	 *    and in the v6->v4 direction FIXEDID remains rejected and
+	 *    takes nat46's explicit segmentation fallback.
+	 *  - vlan_features = features: netif_skb_features() intersects
+	 *    the feature set with vlan_features when an skb still
+	 *    carries a VLAN tag; the registration default (HIGHDMA
+	 *    only) would strip SG/CSUM/TSO and force segmentation of
+	 *    an otherwise passthrough-eligible superpacket. nat46
+	 *    ignores vlan_all (data is already at IP level), so
+	 *    mirroring features here is safe and a no-op in the
+	 *    normal untagged case.
+	 */
+	dev->features |= NETIF_F_SG | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
+			 NETIF_F_TSO | NETIF_F_TSO6 | NETIF_F_TSO_ECN |
+			 NETIF_F_TSO_MANGLEID;
+	dev->hw_features = dev->features;
+	dev->vlan_features = dev->features;
 	dev->flags = IFF_NOARP | IFF_POINTOPOINT;
 }
 
