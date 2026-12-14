@@ -34,8 +34,10 @@ jobs:
           ref: ${{ github.event.inputs.branch || 'openwrt-25.12.6-filogic-perf' }}
           fetch-depth: 0
 
-      - name: Fetch upstream
+      - name: Configure git identity and fetch upstream
         run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream "$UPSTREAM_URL" 2>/dev/null || true
           git fetch --no-tags upstream master
 
