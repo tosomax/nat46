@@ -58,12 +58,18 @@ jobs:
           comm -12 up-files.txt our-files.txt > overlap.txt
 
           # merge di prova, senza pubblicare nulla
-          if git merge --no-commit --no-ff upstream/master > merge.log 2>&1; then
+          set +e
+          git merge --no-commit --no-ff upstream/master > merge.log 2>&1
+          rc=$?
+          set -e
+          if [ "$rc" = 0 ]; then
             echo "clean=yes" >> "$GITHUB_OUTPUT"
           else
             echo "clean=no" >> "$GITHUB_OUTPUT"
-            git diff --name-only --diff-filter=U > conflicts.txt
+            { git diff --name-only --diff-filter=U; git ls-files -u | cut -f2; } | sort -u > conflicts.txt
           fi
+          echo "merge rc=$rc, conflicts: $(wc -l < conflicts.txt 2>/dev/null || echo 0)"
+          tail -5 merge.log || true
           git merge --abort >/dev/null 2>&1 || true
 
       - name: Up to date? Close the rolling issue
@@ -100,7 +106,11 @@ jobs:
             else
               echo "Conflitti nei file:"
               echo '```'
-              cat conflicts.txt 2>/dev/null || echo "(nessuno)"
+              if [ -s conflicts.txt ]; then cat conflicts.txt; else echo "(nessuno)"; fi
+              echo '```'
+              echo "merge.log (ultime righe):"
+              echo '```'
+              tail -5 merge.log 2>/dev/null || echo "(assente)"
               echo '```'
             fi
             echo
