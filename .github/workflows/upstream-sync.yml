@@ -1,0 +1,144 @@
+name: upstream-sync check
+
+# Controlla una volta al giorno se ayourtch/nat46 master ha commit nuovi
+# rispetto a openwrt-25.12.6-filogic-perf. Se sì:
+#  - apre/aggiorna una issue con commit, diffstat, overlap e prova di merge;
+#  - se il merge è pulito, pubblica il branch sync/upstream-<sha>
+#    (il push fa partire il workflow c-compile, che compila e lancia l'harness).
+# Vive sul branch di default (master) perché gli schedule girano solo da lì.
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: branch to compare against upstream
+        required: false
+        default: openwrt-25.12.6-filogic-perf
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BRANCH: ${{ github.event.inputs.branch || 'openwrt-25.12.6-filogic-perf' }}
+      UPSTREAM_URL: https://github.com/ayourtch/nat46.git
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.branch || 'openwrt-25.12.6-filogic-perf' }}
+          fetch-depth: 0
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream "$UPSTREAM_URL" 2>/dev/null || true
+          git fetch --no-tags upstream master
+
+      - name: Compare with upstream
+        id: cmp
+        run: |
+          behind=$(git rev-list --count HEAD..upstream/master)
+          echo "behind=$behind" >> "$GITHUB_OUTPUT"
+          echo "short=$(git rev-parse --short upstream/master)" >> "$GITHUB_OUTPUT"
+          if [ "$behind" = 0 ]; then
+            echo "clean=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          base=$(git merge-base HEAD upstream/master)
+          git log --oneline --no-decorate HEAD..upstream/master > commits.txt
+          git diff --stat "$base..upstream/master" > stat.txt
+          git diff --name-only "$base..upstream/master" | sort > up-files.txt
+          git diff --name-only "$base..HEAD" | sort > our-files.txt
+          comm -12 up-files.txt our-files.txt > overlap.txt
+
+          # merge di prova, senza pubblicare nulla
+          if git merge --no-commit --no-ff upstream/master > merge.log 2>&1; then
+            echo "clean=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "clean=no" >> "$GITHUB_OUTPUT"
+            git diff --name-only --diff-filter=U > conflicts.txt
+          fi
+          git merge --abort >/dev/null 2>&1 || true
+
+      - name: Up to date? Close the rolling issue
+        if: steps.cmp.outputs.behind == '0'
+        run: |
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+                --search 'Upstream sync in:title' --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue close "$num" --repo "$GITHUB_REPOSITORY" \
+              --comment "Nessun commit nuovo upstream: allineati a ${{ steps.cmp.outputs.short }}."
+          fi
+
+      - name: Build the report
+        if: steps.cmp.outputs.behind != '0'
+        run: |
+          {
+            echo "Upstream \`ayourtch/nat46@${{ steps.cmp.outputs.short }}\` ha **${{ steps.cmp.outputs.behind }} commit** nuovi rispetto a \`$BRANCH\`."
+            echo
+            echo "### Commit"
+            echo '```'
+            cat commits.txt
+            echo '```'
+            echo "### Diffstat"
+            echo '```'
+            head -60 stat.txt
+            echo '```'
+            echo "### File toccati da entrambi (candidati ai conflitti)"
+            echo '```'
+            if [ -s overlap.txt ]; then cat overlap.txt; else echo "(nessuno)"; fi
+            echo '```'
+            echo "### Prova di merge"
+            if [ "${{ steps.cmp.outputs.clean }}" = "yes" ]; then
+              echo "Pulito: branch \`sync/upstream-${{ steps.cmp.outputs.short }}\` pubblicato da questo job."
+            else
+              echo "Conflitti nei file:"
+              echo '```'
+              cat conflicts.txt 2>/dev/null || echo "(nessuno)"
+              echo '```'
+            fi
+            echo
+            echo "### Playbook di sincronizzazione"
+            echo '```sh'
+            echo "git worktree add -b sync/upstream-\$(date +%Y%m%d) /tmp/nat46-sync $BRANCH"
+            echo "cd /tmp/nat46-sync && git merge upstream/master"
+            echo "# conflitti: entrambe le parti; la nostra implementazione RCU/ownership vince dove è equivalente"
+            echo "# build SDK 6.12.112 + tests/*.py; aggiornare docs/UPSTREAM-SYNC.md e patches/upstream-master/"
+            echo "# fast-forward di $BRANCH, push, aggiornare la PR #90"
+            echo '```'
+          } > report.md
+
+      - name: Publish the clean merge branch
+        if: steps.cmp.outputs.behind != '0' && steps.cmp.outputs.clean == 'yes'
+        run: |
+          br="sync/upstream-${{ steps.cmp.outputs.short }}"
+          if git ls-remote --exit-code --heads origin "$br" >/dev/null 2>&1; then
+            echo "branch $br già pubblicato"
+          else
+            git checkout -b "$br"
+            git merge --no-ff upstream/master -m "Sync with upstream ${{ steps.cmp.outputs.short }}"
+            git push origin "$br"
+          fi
+
+      - name: Open or update the rolling issue
+        if: steps.cmp.outputs.behind != '0'
+        run: |
+          title="Upstream sync: ${{ steps.cmp.outputs.behind }} new commit(s) (${{ steps.cmp.outputs.short }})"
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+                --search 'Upstream sync in:title' --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue edit "$num" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file report.md
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file report.md
+          fi
+
+      - name: Summary
+        run: |
+          echo "behind: ${{ steps.cmp.outputs.behind }} | merge pulito: ${{ steps.cmp.outputs.clean }}"
+          cat report.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
